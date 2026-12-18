@@ -1,4 +1,3 @@
-use core::cell::RefCell;
 use core::cmp::Ordering;
 
 use crate::DependencyID;
@@ -18,6 +17,7 @@ use bun_output::{declare_scope, scoped_log};
 use bun_semver::String as SemverString;
 use bun_semver::Version as SemverVersion;
 use bun_semver::string::Builder as SemverBuilder;
+use bun_threading::Guarded;
 
 use super::override_selector::{
     PackageSelector, Selector, SelectorError, parse_package_segment, parse_selector,
@@ -150,8 +150,12 @@ pub struct OverrideMap {
     pub(crate) map: ArrayHashMap<PackageNameHash, Dependency>,
     pub(crate) scoped: Vec<ScopedOverride>,
     scoped_names: ArrayHashMap<PackageNameHash, ()>,
-    owner_index: RefCell<OwnerIndex>,
+    /// Locked, because the tasks of the isolated linker read the lockfile next to the main thread.
+    owner_index: Guarded<OwnerIndex>,
 }
+
+const fn assert_sync<T: Sync>() {}
+const _: () = assert_sync::<OverrideMap>();
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Field {
@@ -387,7 +391,7 @@ impl OverrideMap {
     ) -> Option<PackageID> {
         let dep_slices = lockfile.packages.items_dependencies();
         let dependencies_len = lockfile.buffers.dependencies.len();
-        let mut index = self.owner_index.borrow_mut();
+        let mut index = self.owner_index.lock();
         let index = &mut *index;
         if dep_slices.has(index.packages_indexed) {
             for (pkg_id, slice) in dep_slices.iter_enumerated_from(index.packages_indexed) {

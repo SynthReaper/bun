@@ -1836,6 +1836,35 @@ test.concurrent("a file: override that several registry packages depend on is on
   });
 });
 
+// Each folder is linked by a task of its own, while the main thread reads the rules of the lockfile.
+test.concurrent("the file: folders of a folder that a rule gives to one dependent are linked by tasks", async () => {
+  const folders = Array.from({ length: 200 }, (_, i) => `folder-${i}`);
+  const { packageDir } = await registry.createTestDir({
+    bunfigOpts: { linker: "isolated" },
+    files: {
+      "package.json": JSON.stringify({
+        name: "test-pkg-folder-tasks",
+        dependencies: { "one-dep": "1.0.0" },
+        overrides: { "one-dep>no-deps": "file:./vendor" },
+      }),
+      "vendor/package.json": JSON.stringify({
+        name: "no-deps",
+        version: "9.9.9",
+        dependencies: Object.fromEntries(folders.map(name => [name, `file:./${name}`])),
+      }),
+      ...Object.fromEntries(
+        folders.map(name => [`vendor/${name}/package.json`, JSON.stringify({ name, version: "1.0.0" })]),
+      ),
+    },
+  });
+  const env = installEnv(packageDir);
+  const installed = `${folders.length + 2} packages installed`;
+
+  expect((await runBunInstall(env, packageDir)).out).toContain(installed);
+  await rm(join(packageDir, "node_modules"), { recursive: true, force: true });
+  expect((await runBunInstall(env, packageDir, { frozenLockfile: true })).out).toContain(installed);
+});
+
 describe.concurrent("link: dependencies", () => {
   async function runBun(args: string[], cwd: string, env: NodeJS.Dict<string>) {
     await using proc = spawn({
