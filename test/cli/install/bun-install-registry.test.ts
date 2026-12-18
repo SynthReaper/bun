@@ -8720,37 +8720,42 @@ describe.concurrent("transitive file dependencies", () => {
     ]);
   });
 
+  async function installWith(flags: string[], packageDir: string, env: NodeJS.Dict<string>, ...args: string[]) {
+    await using proc = spawn({
+      cmd: [bunExe(), "install", ...flags, ...args],
+      cwd: packageDir,
+      stdout: "pipe",
+      stderr: "pipe",
+      env,
+    });
+    const [out, err, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(err).not.toContain("error:");
+    expect(exitCode).toBe(0);
+    return out;
+  }
+  /**
+   * The directory of the last of `names`, each found from the real directory of the one before. The files of a folder
+   * dependency can be links to their sources, so only directories are followed.
+   */
+  function seenThrough(packageDir: string, ...names: string[]) {
+    let at = packageDir;
+    for (const name of names) {
+      let from = at;
+      while (!existsSync(join(from, "node_modules", name, "package.json"))) {
+        if (from === dirname(from)) throw new Error(`${name} is not installed for ${at}`);
+        from = dirname(from);
+      }
+      at = realpathSync(join(from, "node_modules", name));
+    }
+    return at;
+  }
+  async function versionSeenThrough(packageDir: string, ...names: string[]) {
+    return (await file(join(seenThrough(packageDir, ...names), "package.json")).json()).version;
+  }
+
   // The rule is written in the root package.json, so the folder is read like a root `file:` dependency (#44299).
   describe.each(["hoisted", "isolated"])("a file: override of a transitive dependency, %s linker", linker => {
-    async function install(packageDir: string, env: NodeJS.Dict<string>, ...args: string[]) {
-      await using proc = spawn({
-        cmd: [bunExe(), "install", "--linker", linker, "--save-text-lockfile", ...args],
-        cwd: packageDir,
-        stdout: "pipe",
-        stderr: "pipe",
-        env,
-      });
-      const [out, err, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-      expect(err).not.toContain("error:");
-      expect(exitCode).toBe(0);
-      return out;
-    }
-    /**
-     * The version of the last of `names`, each found from the real directory of the one before. The files of a folder
-     * dependency can be links to their sources, so only directories are followed.
-     */
-    async function versionSeenThrough(packageDir: string, ...names: string[]) {
-      let at = packageDir;
-      for (const name of names) {
-        let from = at;
-        while (!existsSync(join(from, "node_modules", name, "package.json"))) {
-          if (from === dirname(from)) throw new Error(`${name} is not installed for ${at}`);
-          from = dirname(from);
-        }
-        at = realpathSync(join(from, "node_modules", name));
-      }
-      return (await file(join(at, "package.json")).json()).version;
-    }
+    const install = installWith.bind(null, ["--linker", linker, "--save-text-lockfile"]);
 
     test.each([
       ["a file: package", { "outer": "file:./outer" }, "outer", { inner: "file:./vendor" }, "inner"],
@@ -8945,6 +8950,358 @@ describe.concurrent("transitive file dependencies", () => {
       expect(lockfile).toContain(`{ "dependencies": { "sub": "file:./sub" } }`);
       expect(lockfile).toContain(`"one-dep/no-deps/sub": ["sub@file:`);
       expect(await versionSeenThrough(packageDir, "one-dep", "no-deps", "sub")).toBe("1.2.3");
+    });
+  });
+
+  // `bb` and the root's `workspaces` entry both lead to packages/b, so its node_modules has two trees in bun.lock.
+  test.each(["hoisted", "isolated"])(
+    "a workspace's folder is installed when a second dependency leads to the workspace, %s linker",
+    async linker => {
+      const { packageDir, packageJson, env } = await setupTest();
+      const manifests = {
+        "package.json": {
+          workspaces: ["packages/*"],
+          dependencies: { bb: "workspace:packages/b", dep: "file:./other" },
+        },
+        "packages/b/package.json": { name: "b", version: "1.0.0", dependencies: { dep: "file:../../held" } },
+        "held/package.json": { name: "held", version: "1.0.0" },
+        "other/package.json": { name: "other", version: "1.0.0" },
+      };
+      await Promise.all(
+        Object.entries(manifests).map(([path, manifest]) =>
+          write(join(packageDir, path), JSON.stringify({ name: "foo", ...manifest })),
+        ),
+      );
+      const install = installWith.bind(null, ["--linker", linker, "--save-text-lockfile"]);
+
+      await install(packageDir, env);
+      expect(await versionSeenThrough(join(packageDir, "packages", "b"), "dep")).toBe("1.0.0");
+      expect(seenThrough(join(packageDir, "packages", "b"), "dep")).toBe(
+        realpathSync(join(packageDir, "packages", "b", "node_modules", "dep")),
+      );
+      expect((await file(join(packageDir, "packages", "b", "node_modules", "dep", "package.json")).json()).name).toBe(
+        "held",
+      );
+      expect(await install(packageDir, env)).toContain("(no changes)");
+    },
+  );
+
+  // A peer names no folder. It is bound to the folder of another dependency, and both linkers read that folder from the
+  // project. `provides-peer-deps-1-0-0` and `forward-peer-deps` depend on `peer-deps`, which has the peer `no-deps`.
+  describe.each(["hoisted", "isolated"] as const)("a peer bound to a folder of the project, %s linker", linker => {
+    const install = installWith.bind(null, ["--linker", linker, "--save-text-lockfile"]);
+    const host = "provides-peer-deps-1-0-0";
+    const member = { dependencies: { "no-deps": "file:../vendor", "peer-deps": "1.0.0" } };
+    const vendor = (name = "no-deps") => JSON.stringify({ name, version: "9.9.9" });
+    /** A tarball of a package with the dependencies `manifest`, which is not in the registry. */
+    const tarball = (name: string, manifest: object, files: Record<string, string> = {}) =>
+      new Bun.Archive(
+        { "package/package.json": JSON.stringify({ name, version: "1.0.0", ...manifest }), ...files },
+        { compress: "gzip" },
+      ).bytes();
+
+    // The last item is where the dependency on `peer-deps` is: a directory of the project, and a package name in it.
+    test.each<[string, Record<string, object>, string[]]>([
+      [
+        "that a rule gives to one dependent",
+        { "package.json": { dependencies: { [host]: "1.0.0" }, overrides: { [`${host}>no-deps`]: "file:./vendor" } } },
+        [".", host],
+      ],
+      [
+        "that a nested rule gives to one dependent",
+        {
+          "package.json": { dependencies: { [host]: "1.0.0" }, overrides: { [host]: { "no-deps": "file:./vendor" } } },
+        },
+        [".", host],
+      ],
+      [
+        "that a resolution gives to one dependent",
+        {
+          "package.json": { dependencies: { [host]: "1.0.0" }, resolutions: { [`${host}/no-deps`]: "file:./vendor" } },
+        },
+        [".", host],
+      ],
+      [
+        "that a rule gives to the peer of one dependent",
+        {
+          "package.json": {
+            dependencies: { "forward-peer-deps": "1.0.0" },
+            overrides: { "forward-peer-deps>no-deps": "file:./vendor" },
+          },
+        },
+        [".", "forward-peer-deps"],
+      ],
+      ["that a workspace depends on", { "package.json": { workspaces: ["a"] }, "a/package.json": member }, ["a"]],
+      [
+        "that a workspace depends on through a catalog",
+        {
+          "package.json": { workspaces: { packages: ["a"], catalog: { "no-deps": "file:./vendor" } } },
+          "a/package.json": { dependencies: { "no-deps": "catalog:", "peer-deps": "1.0.0" } },
+        },
+        ["a"],
+      ],
+      [
+        "that a file: package depends on",
+        { "package.json": { dependencies: { a: "file:./a" } }, "a/package.json": { version: "1.0.0", ...member } },
+        [".", "a"],
+      ],
+    ])("%s", async (_, manifests, [directory, ...dependent]) => {
+      const { packageDir, env } = await setupTest();
+      await Promise.all([
+        ...Object.entries(manifests).map(([path, manifest]) =>
+          write(join(packageDir, path), JSON.stringify({ name: dirname(path) === "." ? "foo" : "a", ...manifest })),
+        ),
+        write(join(packageDir, "vendor", "package.json"), vendor()),
+      ]);
+      const from = [join(packageDir, directory), ...dependent];
+      const check = async () => {
+        expect(await versionSeenThrough(...from, "no-deps")).toBe("9.9.9");
+        expect(await versionSeenThrough(...from, "peer-deps", "no-deps")).toBe("9.9.9");
+      };
+
+      await install(packageDir, env);
+      await check();
+      const lockfile = await file(join(packageDir, "bun.lock")).text();
+      expect(lockfile).toContain(`"peer-deps/no-deps": ["no-deps@file:vendor", {}]`);
+      expect(await install(packageDir, env)).toContain("(no changes)");
+      await Promise.all(
+        ["node_modules", join("a", "node_modules")].map(dir =>
+          rm(join(packageDir, dir), { recursive: true, force: true }),
+        ),
+      );
+      await install(packageDir, env, "--frozen-lockfile");
+      await check();
+      expect(await file(join(packageDir, "bun.lock")).text()).toBe(lockfile);
+    });
+
+    test("that a rule gives to one dependent, from bun.lockb", async () => {
+      const { packageDir, packageJson, env } = await setupTest();
+      await Promise.all([
+        write(
+          packageJson,
+          JSON.stringify({
+            name: "foo",
+            dependencies: { [host]: "1.0.0" },
+            overrides: { [`${host}>no-deps`]: "file:./vendor" },
+          }),
+        ),
+        write(join(packageDir, "vendor", "package.json"), vendor()),
+      ]);
+      const installBinary = installWith.bind(null, ["--linker", linker]);
+
+      await installBinary(packageDir, env);
+      expect(await versionSeenThrough(packageDir, host, "peer-deps", "no-deps")).toBe("9.9.9");
+      expect(["bun.lock", "bun.lockb"].map(name => existsSync(join(packageDir, name)))).toEqual([false, true]);
+      await rm(join(packageDir, "node_modules"), { recursive: true, force: true });
+      await installBinary(packageDir, env, "--frozen-lockfile");
+      expect(await versionSeenThrough(packageDir, host, "peer-deps", "no-deps")).toBe("9.9.9");
+    });
+
+    // The rule names the folder, so the copy for the peer gets the links of the folder, like the copy for the rule.
+    // symlink() needs Developer Mode or elevation on Windows.
+    test.skipIf(isWindows)("that a rule gives to one dependent and that has a link", async () => {
+      const { packageDir, packageJson, env } = await setupTest();
+      await Promise.all([
+        write(
+          packageJson,
+          JSON.stringify({
+            name: "foo",
+            dependencies: { [host]: "1.0.0" },
+            overrides: { [`${host}>no-deps`]: "file:./vendor" },
+          }),
+        ),
+        write(join(packageDir, "vendor", "package.json"), vendor()),
+        write(join(packageDir, "vendor", "plain.js"), "module.exports = 'plain';"),
+      ]);
+      await symlink("plain.js", join(packageDir, "vendor", "alias.js"));
+
+      await install(packageDir, env);
+      const copies = [["no-deps"], ["peer-deps", "no-deps"]].map(names => seenThrough(packageDir, host, ...names));
+      expect(await Promise.all(copies.map(copy => readlink(join(copy, "alias.js"))))).toEqual(["plain.js", "plain.js"]);
+      expect(await install(packageDir, env)).toContain("(no changes)");
+    });
+
+    // The workspace names the folder, so its copy for the peer is set up like the workspace's own copy.
+    describe("that a workspace depends on and that has", () => {
+      const workspace = async (root: object, folder: object) => {
+        const { packageDir, packageJson, env } = await setupTest();
+        await Promise.all([
+          // `bun pm trust` takes the linker from bunfig.toml.
+          registry.writeBunfig(packageDir, { saveTextLockfile: false, linker }),
+          write(packageJson, JSON.stringify({ name: "foo", workspaces: ["a"], ...root })),
+          write(join(packageDir, "a", "package.json"), JSON.stringify({ name: "a", ...member })),
+          write(join(packageDir, "vendor", "package.json"), JSON.stringify({ ...JSON.parse(vendor()), ...folder })),
+          write(join(packageDir, "vendor", "build.js"), `require("fs").writeFileSync("built.txt", "");`),
+        ]);
+        const copies = () =>
+          [["no-deps"], ["peer-deps", "no-deps"]].map(names => seenThrough(join(packageDir, "a"), ...names));
+        return { packageDir, env, copies };
+      };
+      const postinstall = { scripts: { postinstall: `${bunExe()} build.js` } };
+
+      test("a trusted script: bun install runs it in the copy for the peer", async () => {
+        const { packageDir, env, copies } = await workspace({ trustedDependencies: ["no-deps"] }, postinstall);
+
+        await install(packageDir, env);
+        expect(copies().map(copy => existsSync(join(copy, "built.txt")))).toEqual([true, true]);
+      });
+
+      test("a blocked script: bun pm trust runs it in the copy for the peer", async () => {
+        const { packageDir, env, copies } = await workspace({}, postinstall);
+
+        await install(packageDir, env);
+        expect(copies().map(copy => existsSync(join(copy, "built.txt")))).toEqual([false, false]);
+        await using proc = spawn({
+          cmd: [bunExe(), "pm", "trust", "--all"],
+          cwd: packageDir,
+          stdout: "pipe",
+          stderr: "pipe",
+          env,
+        });
+        const [err, exitCode] = await Promise.all([proc.stderr.text(), proc.exited, proc.stdout.text()]);
+        expect(err).not.toContain("error:");
+        expect(exitCode).toBe(0);
+        expect(copies().map(copy => existsSync(join(copy, "built.txt")))).toEqual([true, true]);
+      });
+
+      // symlink() needs Developer Mode or elevation on Windows.
+      test.skipIf(isWindows)("a link: the copy for the peer has it", async () => {
+        const { packageDir, env, copies } = await workspace({}, {});
+        await symlink("build.js", join(packageDir, "vendor", "alias.js"));
+
+        await install(packageDir, env);
+        expect(await Promise.all(copies().map(copy => readlink(join(copy, "alias.js"))))).toEqual([
+          "build.js",
+          "build.js",
+        ]);
+        expect(await install(packageDir, env)).toContain("(no changes)");
+      });
+    });
+
+    // The workspace may name a folder anywhere, and so the copy for the peer may come from there too.
+    test("that a workspace depends on, outside the project", async () => {
+      const { packageDir, packageJson, env } = await setupTest();
+      using outside = tempDir("peer-folder-outside-project", { "vendor/package.json": vendor() });
+      const folder = join(String(outside), "vendor").replaceAll("\\", "/");
+      await Promise.all([
+        write(packageJson, JSON.stringify({ name: "foo", workspaces: ["a"] })),
+        write(
+          join(packageDir, "a", "package.json"),
+          JSON.stringify({ name: "a", dependencies: { "no-deps": `file:${folder}`, "peer-deps": "1.0.0" } }),
+        ),
+      ]);
+
+      await install(packageDir, env);
+      expect(await versionSeenThrough(join(packageDir, "a"), "peer-deps", "no-deps")).toBe("9.9.9");
+    });
+
+    // The package with the peer ships a directory at the path that the project's folder has.
+    test("is not the directory of that path in the package with the peer", async () => {
+      const { packageDir, packageJson, env } = await setupTest();
+      await Promise.all([
+        write(packageJson, JSON.stringify({ name: "foo", workspaces: ["a"] })),
+        write(
+          join(packageDir, "a", "package.json"),
+          JSON.stringify({ name: "a", dependencies: { "no-deps": "file:../vendor", plugin: "file:../plugin.tgz" } }),
+        ),
+        write(join(packageDir, "vendor", "package.json"), vendor()),
+        write(
+          join(packageDir, "plugin.tgz"),
+          await tarball(
+            "plugin",
+            { peerDependencies: { "no-deps": "*" } },
+            { "package/vendor/package.json": JSON.stringify({ name: "no-deps", version: "6.6.6" }) },
+          ),
+        ),
+      ]);
+
+      await install(packageDir, env);
+      expect(await versionSeenThrough(join(packageDir, "a"), "plugin", "no-deps")).toBe("9.9.9");
+    });
+
+    // `ships-folder` declares `no-deps` as `file:./no-deps` and ships that folder, which is no folder of the project.
+    describe("and a folder that another package ships", () => {
+      const shipsFolder = () =>
+        tarball(
+          "ships-folder",
+          { dependencies: { "no-deps": "file:no-deps", "peer-deps": "1.0.0" } },
+          { "package/no-deps/package.json": JSON.stringify({ name: "no-deps", version: "6.6.6" }) },
+        );
+
+      test("the peer gets no copy of a folder that is inside another package", async () => {
+        const { packageDir, packageJson, env } = await setupTest();
+        await Promise.all([
+          write(
+            packageJson,
+            JSON.stringify({ name: "foo", dependencies: { "ships-folder": "file:./ships-folder.tgz" } }),
+          ),
+          write(join(packageDir, "ships-folder.tgz"), await shipsFolder()),
+        ]);
+
+        await install(packageDir, env);
+        expect(await versionSeenThrough(packageDir, "ships-folder", "no-deps")).toBe("6.6.6");
+        expect(() => seenThrough(packageDir, "ships-folder", "peer-deps", "no-deps")).toThrow(
+          "no-deps is not installed for",
+        );
+        expect(await install(packageDir, env)).toContain("(no changes)");
+      });
+
+      // bun.lock has the text `no-deps@file:no-deps` for both folders.
+      test("a rule for the peer gives it the project's folder of the same path", async () => {
+        const { packageDir, packageJson, env } = await setupTest();
+        await Promise.all([
+          write(
+            packageJson,
+            JSON.stringify({
+              name: "foo",
+              dependencies: { "ships-folder": "file:./ships-folder.tgz" },
+              overrides: { "peer-deps>no-deps": "file:./no-deps" },
+            }),
+          ),
+          write(join(packageDir, "ships-folder.tgz"), await shipsFolder()),
+          write(join(packageDir, "no-deps", "package.json"), vendor()),
+        ]);
+        const seen = async () => [
+          await versionSeenThrough(packageDir, "ships-folder", "no-deps"),
+          await versionSeenThrough(packageDir, "ships-folder", "peer-deps", "no-deps"),
+        ];
+
+        await install(packageDir, env);
+        expect(await seen()).toEqual(["6.6.6", "9.9.9"]);
+        await rm(join(packageDir, "node_modules"), { recursive: true, force: true });
+        await install(packageDir, env, "--frozen-lockfile");
+        expect(await seen()).toEqual(["6.6.6", "9.9.9"]);
+      });
+
+      // The peer of a `file:` package has a path of its own, which is also `file:no-deps` in bun.lock.
+      test("a file: package that names the folder for its peer gets the project's folder of the same path", async () => {
+        const { packageDir, packageJson, env } = await setupTest();
+        await Promise.all([
+          write(
+            packageJson,
+            JSON.stringify({
+              name: "foo",
+              dependencies: { "ships-folder": "file:./ships-folder.tgz", local: "file:./local" },
+            }),
+          ),
+          write(join(packageDir, "ships-folder.tgz"), await shipsFolder()),
+          write(
+            join(packageDir, "local", "package.json"),
+            JSON.stringify({ name: "local", version: "1.0.0", peerDependencies: { "no-deps": "file:../no-deps" } }),
+          ),
+          write(join(packageDir, "no-deps", "package.json"), vendor()),
+        ]);
+        const seen = async () => [
+          await versionSeenThrough(packageDir, "ships-folder", "no-deps"),
+          await versionSeenThrough(packageDir, "local", "no-deps"),
+        ];
+
+        await install(packageDir, env);
+        expect(await seen()).toEqual(["6.6.6", "9.9.9"]);
+        await rm(join(packageDir, "node_modules"), { recursive: true, force: true });
+        await install(packageDir, env, "--frozen-lockfile");
+        expect(await seen()).toEqual(["6.6.6", "9.9.9"]);
+      });
     });
   });
 

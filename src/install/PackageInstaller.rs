@@ -21,7 +21,7 @@ use crate::lifecycle_script_runner::{InstallCtx, LifecycleScriptSubprocess, Unfi
 // struct `PackageManager.lockfile` actually carries). `lockfile_real` is still
 // imported for `tree::Id` / `Tree` / `package::*`, all of
 // which are the same types re-exported through `crate::lockfile`.
-use crate::lockfile::Lockfile;
+use crate::lockfile::{FolderRows, FolderSource, Lockfile};
 use crate::lockfile_real::package::{PackageColumns, scripts::Scripts as PackageScripts};
 use crate::lockfile_real::{self as lockfile, Tree, tree};
 use crate::network_task::ForTarballError;
@@ -68,6 +68,8 @@ pub struct PackageInstaller<'a> {
     /// Acquired when the first package is linked, so an install with nothing to link never takes
     /// the lock.
     pub(crate) staging_lock: Option<package_install::StagingLock>,
+    /// Built for the first `file:` folder outside the project's own `node_modules`.
+    pub(crate) folders: Option<FolderRows>,
     /// The `node_modules` that the last package was linked into. It's kept open for the next
     /// package.
     pub(crate) tree_dir: Option<TreeDir>,
@@ -1671,6 +1673,7 @@ impl PackageInstaller<'_> {
         let cache_dir;
         let mut cache_dir_subpath = ZStr::EMPTY;
         let mut cache = None;
+        let mut folder_source = None;
         bun_output::scoped_log!(
             PackageInstaller,
             "Installing {}@{}",
@@ -1728,6 +1731,26 @@ impl PackageInstaller<'_> {
                     && !manager
                         .lockfile
                         .is_workspace_tree_id(self.node_modules.tree_id);
+                if !is_workspace {
+                    let source = manager.lockfile.folder_source(
+                        &mut self.folders,
+                        self.node_modules.tree_id,
+                        dependency_id,
+                        package_id,
+                    );
+                    if source == FolderSource::Unlinked {
+                        if log_level.show_progress() {
+                            manager.progress.complete_one(NodeId::Install);
+                        }
+                        self.increment_tree_install_count(
+                            manager,
+                            is_pending_package_install,
+                            log_level,
+                        );
+                        return;
+                    }
+                    folder_source = Some(source);
+                }
                 if folder.len() >= self.folder_path_buf.len() {
                     if log_level != Options::LogLevel::Silent {
                         Output::err(
@@ -1741,12 +1764,10 @@ impl PackageInstaller<'_> {
                     }
                     return self.fail(manager, is_pending_package_install, log_level);
                 }
-                let is_inside_package =
-                    is_transitive && !manager.lockfile.is_trusted_folder_dependency(dependency_id);
-                if !is_workspace
-                    && match is_inside_package {
-                        true => bin::bin_target_escapes_package_dir(folder),
-                        false => is_whole_file_system(folder),
+                if let Some(source) = folder_source
+                    && match source.is_trusted() {
+                        false => bin::bin_target_escapes_package_dir(folder),
+                        true => is_whole_file_system(folder),
                     }
                 {
                     if log_level != Options::LogLevel::Silent {
@@ -2038,16 +2059,9 @@ impl PackageInstaller<'_> {
                     {
                         // This is a transitive folder dependency. It is not hoisted.
                         //
-                        // A transitive `Resolution::Folder` declared by a local `file:` package
-                        // is relative to the top-level dir (`Package::parse` normalized it), so
-                        // install it from `installer.cache_dir` (the cwd, set in the switch above).
-                        // The same holds for a path from a root `overrides`/`resolutions` rule.
-                        if resolution.tag == resolution::Tag::Folder
-                            && (manager
-                                .lockfile
-                                .is_folder_tree_id(self.node_modules.tree_id)
-                                || manager.lockfile.is_overridden_dependency(dependency_id))
-                        {
+                        // A folder of the project is installed from `installer.cache_dir` (the
+                        // cwd, set in the switch above).
+                        if matches!(folder_source, Some(FolderSource::Project(_))) {
                             break 'result installer.install(
                                 staging,
                                 skip_delete,
@@ -2185,12 +2199,10 @@ impl PackageInstaller<'_> {
                 }
             };
 
-            // A folder that a published package ships inside itself is copied from that package's
-            // directory, not from the cwd, so its symlinks are not recreated.
-            if resolution.tag == resolution::Tag::Folder
+            // The install backends skip symlinks. Only a folder that the project names gets them
+            // back.
+            if folder_source.is_some_and(FolderSource::is_named)
                 && matches!(install_result, package_install::InstallResult::Success)
-                && installer.cache_dir == Fd::cwd()
-                && !manager.lockfile.is_folder_inside_declarer(dependency_id)
                 && let Ok(dest) = destination_dir.open_at(installer.destination_dir_subpath)
             {
                 for text in package_install::lay_folder_links(installer.cache_dir_subpath, &dest) {
@@ -2460,11 +2472,21 @@ impl PackageInstaller<'_> {
         pkg_name: String,
         record_trust: bool,
     ) {
-        if manager.lockfile.is_folder_inside_declarer(dependency_id) {
+        let resolution = &manager.lockfile.packages.items_resolution()[package_id];
+        // The lifecycle scripts of a `file:` folder only run if the project names the folder.
+        if resolution.tag == resolution::Tag::Folder
+            && !(manager.lockfile)
+                .folder_source(
+                    &mut self.folders,
+                    self.node_modules.tree_id,
+                    dependency_id,
+                    package_id,
+                )
+                .is_named()
+        {
             return;
         }
 
-        let resolution = &manager.lockfile.packages.items_resolution()[package_id];
         let string_buf = manager.lockfile.buffers.string_bytes.as_slice();
 
         let dep = &manager.lockfile.buffers.dependencies.as_slice()[dependency_id];

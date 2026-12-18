@@ -302,6 +302,95 @@ impl LinkedMembers {
 }
 
 // ────────────────────────────────────────────────────────────────────────────
+// FolderRows
+// ────────────────────────────────────────────────────────────────────────────
+
+/// Where a dependency gets the files of its `file:` folder from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FolderSource {
+    /// From the project: the path is relative to the project root.
+    Project(FolderTrust),
+    /// From the package that declares the dependency: the path is relative to that package.
+    InDeclarer,
+    /// From nowhere. The folder is inside another package, or a lockfile bound a dependency of an
+    /// installed package to a folder that the dependency doesn't name.
+    Unlinked,
+}
+
+/// What the project says about a folder that it has.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FolderTrust {
+    /// Nothing. The copy gets no symlinks, and its lifecycle scripts don't run.
+    Unnamed,
+    /// A rule for one package names it. The symlinks of the folder are recreated in the copy, and
+    /// its lifecycle scripts may run.
+    Named,
+    /// A package.json of the project or a plain override names it, so its path may also leave the
+    /// project.
+    Trusted,
+}
+
+impl FolderSource {
+    pub fn is_named(self) -> bool {
+        matches!(self, FolderSource::Project(trust) if trust >= FolderTrust::Named)
+    }
+
+    pub(crate) fn is_trusted(self) -> bool {
+        self == FolderSource::Project(FolderTrust::Trusted)
+    }
+}
+
+/// The result of `Lockfile::folder_rows`. Without a folder package, it's empty and owns no memory.
+#[derive(Default)]
+pub struct FolderRows {
+    /// The dependencies whose path is relative to the package that declares them.
+    in_declarer: IdSet<DependencyID>,
+    /// The folders whose path no package of the project and no rule gives.
+    outside_project: IdSet<PackageID>,
+    /// The folders that a dependency with a rule or an `is_trusted_folder_dependency` dependency
+    /// resolves to.
+    named: IdSet<PackageID>,
+    /// The folders that an `is_trusted_folder_dependency` dependency resolves to.
+    trusted: IdSet<PackageID>,
+}
+
+impl FolderRows {
+    pub(crate) fn is_in_declarer(&self, row: DependencyID) -> bool {
+        self.in_declarer.is_set_allow_out_of_bound(row, false)
+    }
+
+    pub(crate) fn is_outside_project(
+        &self,
+        folder: impl bun_collections::id::MaybeId<PackageID>,
+    ) -> bool {
+        (self.outside_project).is_set_allow_out_of_bound(folder, false)
+    }
+
+    /// The most that any dependency that resolves to `folder` says about it.
+    pub(crate) fn trust(&self, folder: PackageID) -> FolderTrust {
+        if self.trusted.is_set_allow_out_of_bound(folder, false) {
+            FolderTrust::Trusted
+        } else if self.named.is_set_allow_out_of_bound(folder, false) {
+            FolderTrust::Named
+        } else {
+            FolderTrust::Unnamed
+        }
+    }
+
+    /// Returns true if `folder` is inside `package`, for one of its dependencies.
+    pub(crate) fn is_inside_package(
+        &self,
+        lockfile: &Lockfile,
+        package: PackageID,
+        folder: PackageID,
+    ) -> bool {
+        let resolutions = lockfile.buffers.resolutions.as_slice();
+        (lockfile.packages.items_dependencies()[package].ids())
+            .any(|row| resolutions[row] == folder && self.is_in_declarer(row))
+    }
+}
+
+// ────────────────────────────────────────────────────────────────────────────
 // DepSorter
 // ────────────────────────────────────────────────────────────────────────────
 
@@ -1146,16 +1235,6 @@ impl Lockfile {
             .contains_name(dep.name_hash, dep.name.slice(buf), buf)
     }
 
-    /// Returns true if dependency `id` is a `file:` folder inside the package that declares it. The
-    /// lifecycle scripts of such a folder aren't run.
-    pub fn is_folder_inside_declarer(&self, id: DependencyID) -> bool {
-        let target = self.buffers.resolutions[id];
-        (self.packages.items_resolution().get(target))
-            .is_some_and(|resolution| resolution.tag == ResolutionTag::Folder)
-            && !self.is_trusted_folder_dependency(id)
-            && !self.is_overridden_dependency(id)
-    }
-
     /// Returns true if `is_trusted_folder_dependency` holds for any dependency that resolves to
     /// `id`, whether or not this install links it.
     pub(crate) fn is_trusted_folder_package(&self, id: PackageID) -> bool {
@@ -1163,11 +1242,109 @@ impl Lockfile {
             .any(|(dep_id, &target)| target == id && self.is_trusted_folder_dependency(dep_id))
     }
 
-    /// Returns true if the project names the folder `id`: a dependency that resolves to it is not
-    /// `is_folder_inside_declarer`.
-    pub(crate) fn is_project_folder_package(&self, id: PackageID) -> bool {
-        (self.buffers.resolutions.iter_enumerated())
-            .any(|(dep_id, &target)| target == id && !self.is_folder_inside_declarer(dep_id))
+    /// Classifies the dependencies on `file:` folders, for both linkers. A `Resolution::Folder`
+    /// only has a path, which is relative to the project or to the package that declares it.
+    /// Main thread only: the lookup of a dependency's rule fills a cache in `OverrideMap`.
+    pub(crate) fn folder_rows(&self) -> FolderRows {
+        let packages = self.packages.items_resolution();
+        if !(packages.iter()).any(|resolution| resolution.tag == ResolutionTag::Folder) {
+            return FolderRows::default();
+        }
+        let dependencies = self.buffers.dependencies.as_slice();
+        let resolutions = self.buffers.resolutions.as_slice();
+        let buf = self.buffers.string_bytes.as_slice();
+
+        let mut rows = FolderRows {
+            in_declarer: bun_core::handle_oom(IdSet::init_empty(dependencies.len())),
+            outside_project: bun_core::handle_oom(IdSet::init_empty(packages.len())),
+            named: bun_core::handle_oom(IdSet::init_empty(packages.len())),
+            trusted: bun_core::handle_oom(IdSet::init_empty(packages.len())),
+        };
+        for (id, resolution) in packages.iter_enumerated() {
+            if resolution.tag == ResolutionTag::Folder {
+                rows.outside_project.set(id);
+            }
+        }
+
+        for (declarer, list) in self.packages.items_dependencies().iter_enumerated() {
+            let is_local = packages[declarer].tag.is_local_package();
+            let mut is_trusted_declarer = None;
+            for row in list.ids() {
+                let Some(folder) = (resolutions[row].within(packages))
+                    .filter(|&target| packages[target].tag == ResolutionTag::Folder)
+                else {
+                    continue;
+                };
+                let dependency = &dependencies[row];
+                let declares_folder = dependency.version.tag() == dependency::Tag::Folder;
+                let has_rule = self.is_overridden_dependency(row);
+                // A package of the project names the folder, or a rule of the root package.json
+                // does. A peer with a range only borrows the folder of another dependency, and so
+                // does a range of an installed package that a migrated lockfile binds to a folder.
+                if (is_local && (declares_folder || !dependency.behavior.is_peer())) || has_rule {
+                    rows.outside_project.unset(folder);
+                } else if declares_folder {
+                    rows.in_declarer.set(row);
+                }
+                // `is_trusted_folder_dependency`, without its search for the declarer.
+                let is_trusted = *is_trusted_declarer
+                    .get_or_insert_with(|| self.is_local_declarer(declarer))
+                    || (self.overrides).contains_name(
+                        dependency.name_hash,
+                        dependency.name.slice(buf),
+                        buf,
+                    );
+                if is_trusted {
+                    rows.trusted.set(folder);
+                }
+                if is_trusted || has_rule {
+                    rows.named.set(folder);
+                }
+            }
+        }
+        rows
+    }
+
+    /// Where dependency `row`, placed in tree `tree_id`, gets the files of the folder `package`
+    /// from. `folders` is built for the first folder outside the project's own `node_modules`.
+    pub fn folder_source(
+        &self,
+        folders: &mut Option<FolderRows>,
+        tree_id: tree::Id,
+        row: DependencyID,
+        package: PackageID,
+    ) -> FolderSource {
+        // The root and the workspaces name their folders themselves.
+        if self.is_workspace_tree_id(tree_id) {
+            return FolderSource::Project(FolderTrust::Trusted);
+        }
+        let folders = folders.get_or_insert_with(|| self.folder_rows());
+        if folders.is_in_declarer(row) {
+            return FolderSource::InDeclarer;
+        }
+        if folders.is_outside_project(package) {
+            return FolderSource::Unlinked;
+        }
+        let dependency = &self.buffers.dependencies[row];
+        let has_rule = self.is_overridden_dependency(row);
+        if dependency.version.tag() != dependency::Tag::Folder && !has_rule {
+            // A peer has the folder of the dependency that it's bound to.
+            if dependency.behavior.is_peer() {
+                return FolderSource::Project(folders.trust(package));
+            }
+            // Only a lockfile binds this range to the folder. An installed package loads the
+            // copy that is above it, if there is one.
+            if !(self.tree_owner_tag(tree_id)).is_some_and(ResolutionTag::is_local_package) {
+                return FolderSource::Unlinked;
+            }
+        }
+        FolderSource::Project(if self.is_trusted_folder_dependency(row) {
+            FolderTrust::Trusted
+        } else if has_rule {
+            FolderTrust::Named
+        } else {
+            FolderTrust::Unnamed
+        })
     }
 
     /// Does this tree id belong to a workspace (including workspace root)?
