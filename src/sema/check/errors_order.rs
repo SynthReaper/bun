@@ -542,6 +542,7 @@ impl Checker<'_, '_> {
             && !is_optional
             && !(kind == Kind::MethodDeclaration && flags.contains(Flags::STATIC))
             && (self.module_options(file).reports_define_for_class_fields
+                && !is_ambient_instance_property_declaration(hir, declaration)
                 || !self.is_property_declared_in_ancestor_class(file, declaration, name))
         {
             2729
@@ -587,6 +588,15 @@ impl Checker<'_, '_> {
             .get_immediately_invoked_function_expression(self.hir(file), f)
             .is_some()
     }
+}
+
+/// `isAmbientInstancePropertyDeclaration`: a property with `declare` emits nothing, so an inherited property stays as
+/// the ancestor class initialized it.
+fn is_ambient_instance_property_declaration(hir: &File, declaration: Node) -> bool {
+    matches!(hir.data(declaration), NodeData::Member(m)
+        if hir.kind(declaration) == Kind::PropertyDeclaration
+            && !hir.flags(declaration).contains(Flags::STATIC)
+            && hir.find_modifier(hir[m].modifiers, Flags::AMBIENT).is_some())
 }
 
 /// `isImmediatelyUsedInInitializerOfBlockScopedVariable`
