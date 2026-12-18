@@ -1565,7 +1565,7 @@ impl<'a> Installer<'a> {
         }
 
         let pkg_id = self.store.pkg_id(entry_id);
-        if self.lockfile().is_trusted_folder_package(pkg_id)
+        if self.store.folders.is_trusted(pkg_id)
             && let Ok(dest) = sys::Dir::open(&copy)
         {
             return Ok(crate::package_install::lay_folder_links(path, &dest));
@@ -2018,7 +2018,7 @@ impl<'a> Installer<'a> {
             let dep_res = &pkg_resolutions[dep_pkg_id];
             let folder_inside_this_package = match dep_res.kind() {
                 ResolutionKind::Folder(folder)
-                    if super::folder_is_inside_package(lockfile, pkg_id, dep_pkg_id) =>
+                    if (self.store.folders).is_inside_package(lockfile, pkg_id, dep_pkg_id) =>
                 {
                     Some(folder)
                 }

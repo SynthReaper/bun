@@ -1461,6 +1461,31 @@ describe.skipIf(isWindows).each(["isolated", "hoisted"] as const)("links in a fi
     },
   );
 
+  // A rule for one dependent does not make the folder one that the project names, so the copy gets no links. It is
+  // compared with the folder without them.
+  test.concurrent("the links of a folder that a rule gives to one dependent are left out, once", async () => {
+    const { packageDir } = await registry.createTestDir({
+      bunfigOpts: { linker },
+      files: {
+        "package.json": JSON.stringify({
+          name: "folder-links",
+          dependencies: { "one-dep": "1.0.0" },
+          overrides: { "one-dep>no-deps": "file:./vendor/lib" },
+        }),
+        "vendor/lib/package.json": JSON.stringify({ name: "no-deps", version: "9.9.9" }),
+        "vendor/lib/plain.js": "module.exports = 'plain';",
+      },
+    });
+    symlinkSync("plain.js", join(packageDir, "vendor", "lib", "alias.js"));
+
+    await runBunInstall(installEnv(packageDir), packageDir);
+    const oneDep = createRequire(join(realpathSync(join(packageDir, "node_modules", "one-dep")), "package.json"));
+    expect(await readdirSorted(dirname(oneDep.resolve("no-deps/package.json")))).toEqual(["package.json", "plain.js"]);
+
+    const { out } = await runBunInstall(installEnv(packageDir), packageDir, { savesLockfile: false });
+    expect(out).toContain("(no changes)");
+  });
+
   test.concurrent("one to a file whose name starts with a backslash is a link in the copy", async () => {
     const { packageDir } = await registry.createTestDir({
       bunfigOpts: { linker },

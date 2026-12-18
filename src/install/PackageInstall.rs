@@ -404,14 +404,22 @@ pub(crate) fn make_open_real_dir(base: &Dir, sub_path: &ZStr) -> sys::Maybe<Dir>
 }
 
 /// Returns true if `dest` is still a hardlinked copy of `src`, which means both have the same entry
-/// names and inodes. `rel` is the path of `src` inside the `file:` folder.
-fn is_hardlinked_copy(root: &mut FolderRoot<'_>, rel: &mut Vec<u8>, src: &Dir, dest: &Dir) -> bool {
+/// names and inodes. `rel` is the path of `src` inside the `file:` folder. `links` is false for a
+/// copy that didn't get the folder's symlinks (`lay_folder_links`).
+fn is_hardlinked_copy(
+    root: &mut FolderRoot<'_>,
+    rel: &mut Vec<u8>,
+    src: &Dir,
+    dest: &Dir,
+    links: bool,
+) -> bool {
     const INO_LEN: usize = core::mem::size_of::<u64>();
     // Lists each entry name followed by its inode number, or 0 for a directory. `folder` is `Some`
     // when `dir` is in the source folder and `None` when it is in the copy.
     fn list(
         dir: &Dir,
         mut folder: Option<(&mut FolderRoot<'_>, &mut Vec<u8>)>,
+        links: bool,
     ) -> Option<Vec<Box<[u8]>>> {
         let mut entries: Vec<Box<[u8]>> = Vec::new();
         let mut iter = sys::iterate_dir(dir.fd());
@@ -429,6 +437,7 @@ fn is_hardlinked_copy(root: &mut FolderRoot<'_>, rel: &mut Vec<u8>, src: &Dir, d
                 // in the copy, because that is what the copy is expected to contain.
                 EntryKind::SymLink if name != b"node_modules" => {
                     let link = match &mut folder {
+                        Some(_) if !links => continue,
                         Some((root, rel)) => {
                             let root = root.get()?;
                             let dir_len = rel.len();
@@ -458,9 +467,10 @@ fn is_hardlinked_copy(root: &mut FolderRoot<'_>, rel: &mut Vec<u8>, src: &Dir, d
         Some(entries)
     }
 
-    let (Some(src_entries), Some(dest_entries)) =
-        (list(src, Some((&mut *root, &mut *rel))), list(dest, None))
-    else {
+    let (Some(src_entries), Some(dest_entries)) = (
+        list(src, Some((&mut *root, &mut *rel)), links),
+        list(dest, None, links),
+    ) else {
         return false;
     };
     src_entries == dest_entries
@@ -478,7 +488,7 @@ fn is_hardlinked_copy(root: &mut FolderRoot<'_>, rel: &mut Vec<u8>, src: &Dir, d
                     let dir_len = rel.len();
                     rel.extend_from_slice(name);
                     rel.push(b'/');
-                    let same = is_hardlinked_copy(root, rel, &src, &dest);
+                    let same = is_hardlinked_copy(root, rel, &src, &dest, links);
                     rel.truncate(dir_len);
                     same
                 }
@@ -487,7 +497,7 @@ fn is_hardlinked_copy(root: &mut FolderRoot<'_>, rel: &mut Vec<u8>, src: &Dir, d
         })
 }
 
-pub(crate) fn is_linked_folder(src: &Dir, dest: &Dir) -> bool {
+pub(crate) fn is_linked_folder(src: &Dir, dest: &Dir, links: bool) -> bool {
     let (Ok(dest_stat), Ok(src_stat)) = (sys::fstat(dest.fd()), sys::fstat(src.fd())) else {
         return false;
     };
@@ -495,7 +505,13 @@ pub(crate) fn is_linked_folder(src: &Dir, dest: &Dir) -> bool {
     // is a link to the folder, not a copy of it.
     dest_stat.st_dev == src_stat.st_dev
         && dest_stat.st_ino != src_stat.st_ino
-        && is_hardlinked_copy(&mut FolderRoot(src, None), &mut Vec::new(), src, dest)
+        && is_hardlinked_copy(
+            &mut FolderRoot(src, None),
+            &mut Vec::new(),
+            src,
+            dest,
+            links,
+        )
 }
 
 /// Real paths to compare a symlink's resolved target against. `top_level_dir` cannot be used for
@@ -1029,12 +1045,14 @@ impl<'a> PackageInstall<'a> {
         matches(&bun_tag_file.bytes)
     }
 
+    /// `folder_links` says whether the copy of a `file:` folder got the folder's symlinks.
     pub(crate) fn verify(
         &mut self,
         resolution: &Resolution,
         integrity: &Integrity,
         skips_verify: bool,
         root_node_modules_dir: &Dir,
+        folder_links: bool,
     ) -> bool {
         let verified = match resolution.kind() {
             resolution::Kind::Git(repo) | resolution::Kind::Github(repo) => {
@@ -1059,7 +1077,7 @@ impl<'a> PackageInstall<'a> {
                 if self.lockfile.is_workspace_tree_id(tree_id)
                     || self.lockfile.is_folder_tree_id(tree_id)
                 {
-                    self.verify_folder()
+                    self.verify_folder(folder_links)
                 } else {
                     // Inside an installed package, and replaced together with it.
                     self.verify_directory_exists(root_node_modules_dir)
@@ -1093,7 +1111,7 @@ impl<'a> PackageInstall<'a> {
 
     /// A folder's contents can change while its lockfile entry stays the same, so this compares the
     /// folder itself.
-    fn verify_folder(&self) -> bool {
+    fn verify_folder(&self, links: bool) -> bool {
         let Ok(node_modules) = Dir::open(&self.node_modules.path) else {
             return false;
         };
@@ -1103,7 +1121,7 @@ impl<'a> PackageInstall<'a> {
         ) else {
             return false;
         };
-        is_linked_folder(&src, &dest)
+        is_linked_folder(&src, &dest, links)
     }
 
     fn read_installed_package_json<'m>(

@@ -7,7 +7,7 @@ use bun_collections::{ArrayHashMap, IdSlice, MultiArrayList};
 use bun_semver::String as SemverString;
 use bun_wyhash::Wyhash;
 
-use crate::lockfile::Lockfile;
+use crate::lockfile::{FolderRows, Lockfile};
 use crate::{Dependency, DependencyID, OptionalDependencyID, PackageID, Resolution};
 
 pub use super::installer::Installer;
@@ -26,6 +26,8 @@ pub struct Store {
     pub(crate) nodes: node::List,
     /// `node_modules/.bun/node_modules` names other than that of the entry's `node_id`.
     pub(crate) hidden_hoist_keys: Vec<entry::DependenciesItem>,
+    /// Accessed from multiple threads.
+    pub(crate) folders: FolderRows,
 }
 
 impl Drop for Store {
