@@ -331,6 +331,12 @@ pub(super) struct Binder<'f, 's> {
     in_assignment_pattern: bool,
     true_target: FlowId,
     false_target: FlowId,
+    /// `currentNullishTarget`: where a nullish left operand goes, for the `??` or `??=` whose left
+    /// operand is being bound.
+    nullish_target: FlowId,
+    /// `currentFalsyTarget`: where a left operand of that `??` or `??=` goes that is falsy but not
+    /// nullish.
+    falsy_target: FlowId,
     pre_switch: FlowId,
     /// The name, the targets of `break` and `continue` with that label, and whether either has been
     /// seen.
@@ -458,6 +464,8 @@ impl<'f, 's> Binder<'f, 's> {
             in_assignment_pattern: false,
             true_target: FlowId::NONE,
             false_target: FlowId::NONE,
+            nullish_target: FlowId::NONE,
+            falsy_target: FlowId::NONE,
             pre_switch: UNREACHABLE,
             labels: Vec::new(),
             cur_fn: FnId::NONE,
@@ -1465,15 +1473,17 @@ impl<'f, 's> Binder<'f, 's> {
 
     fn flow_conditions(&mut self, expr: ExprId, on_true: FlowId, on_false: FlowId) {
         let mut is_narrowing = None;
-        let t = self.flow_condition(true, self.flow, expr, &mut is_narrowing);
+        let t = self.flow_condition(true, false, self.flow, expr, &mut is_narrowing);
         self.add_edge(on_true, t);
-        let f = self.flow_condition(false, self.flow, expr, &mut is_narrowing);
+        let f = self.flow_condition(false, false, self.flow, expr, &mut is_narrowing);
         self.add_edge(on_false, f);
     }
 
+    /// `non_nullish` is `FlowFlagsNonNullish`, which comes with a false `sense`.
     fn flow_condition(
         &mut self,
         sense: bool,
+        non_nullish: bool,
         before: FlowId,
         expr: ExprId,
         is_narrowing: &mut Option<bool>,
@@ -1483,6 +1493,10 @@ impl<'f, 's> Binder<'f, 's> {
         }
         if expr.is_none() {
             return if sense { before } else { UNREACHABLE };
+        }
+        // `true` is never falsy and `null` is always nullish, in parentheses too.
+        if non_nullish && matches!(self.f[expr].kind, ExprKind::True | ExprKind::Null) {
+            return UNREACHABLE;
         }
         // `createFlowCondition`: the keyword determines the branch taken, unless it is
         // parenthesized, an operand of `??`, or the expression before a `?.`.
@@ -1504,6 +1518,7 @@ impl<'f, 's> Binder<'f, 's> {
             before,
             expr,
             sense,
+            non_nullish,
         })
     }
 
@@ -5812,14 +5827,47 @@ impl<'f, 's> Binder<'f, 's> {
         // On the way down, do what `expr` and this function do before the left operand, for each
         // logical operator on the spine. Each entry has the operator, its right operand, its
         // targets, the label before its right operand, and the value `scope_change_of` had outside
-        // it.
-        let mut spine: SmallVec<[(ExprId, ExprId, (FlowId, FlowId), FlowId, FnId); 4]> =
+        // it. The entry of a `??` or `??=` also has its left operand, the target of a left operand
+        // that is falsy but not nullish, and the values `nullish_target` and `falsy_target` had
+        // outside it.
+        type Falsy = Option<(ExprId, FlowId, (FlowId, FlowId))>;
+        let mut spine: SmallVec<[(ExprId, ExprId, (FlowId, FlowId), FlowId, FnId, Falsy); 4]> =
             SmallVec::new();
         let (mut node, mut operands, mut on) = (id, (left, right), (on_true, on_false));
         let mut scope_change_of = self.scope_change_of;
         loop {
             let pre_right = self.branch_label();
-            spine.push((node, operands.1, on, pre_right, scope_change_of));
+            // `bindNullishCoalescingLeft`, up to the left operand.
+            let is_nullish = matches!(
+                self.f[node].kind,
+                ExprKind::Binary {
+                    op: BinOp::Nullish,
+                    ..
+                } | ExprKind::Assign {
+                    op: Some(BinOp::Nullish),
+                    ..
+                }
+            );
+            let falsy = if is_nullish {
+                let is_before_chain = matches!(self.b.parent_of_expr(node), Parent::Expr(parent)
+                    if self.chain_of(parent) == Some((node, ChainLink::Start)));
+                let target = if is_before_chain {
+                    // "In (a ?? b)?.c, a falsy, non-nullish a continues the chain"
+                    on.0
+                } else if on.1 == self.nullish_target {
+                    // "In (a ?? b) ?? c, a falsy, non-nullish a makes the left operand of the
+                    // outer ?? falsy and non-nullish"
+                    self.falsy_target
+                } else {
+                    on.1
+                };
+                let outer = (self.nullish_target, self.falsy_target);
+                (self.nullish_target, self.falsy_target) = (pre_right, target);
+                Some((operands.0, target, outer))
+            } else {
+                None
+            };
+            spine.push((node, operands.1, on, pre_right, scope_change_of, falsy));
             let is_and = matches!(
                 self.f[node].kind,
                 ExprKind::Binary { op: BinOp::And, .. }
@@ -5856,8 +5904,24 @@ impl<'f, 's> Binder<'f, 's> {
             (node, operands) = (operands.0, (left, right));
         }
         // On the way up, bind the right operands, innermost first.
-        while let Some((node, right, on, pre_right, scope_change_of)) = spine.pop() {
+        while let Some((node, right, on, pre_right, scope_change_of, falsy)) = spine.pop() {
             let me = Parent::Expr(node);
+            // `bindNullishCoalescingLeft`, after the left operand.
+            if let Some((operand, target, outer)) = falsy {
+                (self.nullish_target, self.falsy_target) = outer;
+                if self.is_logical(operand) {
+                    // "Conservatively assume that any falsy outcome of a logical left operand may
+                    // be non-nullish"
+                    let nullish = self.finish_label(pre_right);
+                    self.add_edge(target, nullish);
+                } else if target != on.0 {
+                    // "When the targets are the same, the true condition of a non-nullish left
+                    // operand already applies"
+                    let non_nullish =
+                        self.flow_condition(false, true, self.flow, operand, &mut None);
+                    self.add_edge(target, non_nullish);
+                }
+            }
             self.flow = self.finish_label(pre_right);
             if is_assignment && node == id {
                 self.true_target = FlowId::NONE;

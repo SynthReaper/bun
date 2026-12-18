@@ -1221,6 +1221,9 @@ pub enum Flow {
         before: FlowId,
         expr: ExprId,
         sense: bool,
+        /// `FlowFlagsNonNullish`: `sense` is false, and `expr` is the left operand of a `??` or
+        /// `??=` that is falsy but not nullish.
+        non_nullish: bool,
     },
     /// The `switch` was entered at clause `from` (see `entered_clauses`), or at none if that's `NO_CLAUSE`.
     Switch {

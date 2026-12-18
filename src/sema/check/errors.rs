@@ -2778,7 +2778,12 @@ impl Checker<'_, '_> {
                         open.extend(antecedents.first());
                         continue;
                     }
-                    Flow::Cond { expr, .. } => {
+                    // `getTypeAtFlowCondition` applies `FlowFlagsNonNullish` without `narrowType`.
+                    Flow::Cond {
+                        expr,
+                        non_nullish: false,
+                        ..
+                    } => {
                         let condition = bound.symbol_of_expr(expr);
                         if matches!(hir[expr].kind, ExprKind::Ident(_))
                             && condition != symbol

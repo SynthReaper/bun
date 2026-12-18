@@ -1019,6 +1019,8 @@ enum Join {
 /// The operation a `getTypeAtFlowNode` invocation applies to the type at `flow.Antecedent`.
 enum Pending {
     Cond(ExprId, bool),
+    /// `FlowFlagsNonNullish`: the left operand of a `??` or `??=` is falsy but not nullish.
+    FalsyNonNullish(ExprId),
     Switch(StmtId, u32),
     Assert(ExprId),
     /// `a.push(x)`, `a[i] = x`, its flow node, and `Walk::steps` at that node.
@@ -4091,8 +4093,15 @@ impl<'p, 's> Checker<'p, 's> {
     // ───────────────────────────── tests ─────────────────────────────
 
     /// True if `narrow` may narrow `reference` by `expr`, the flow node `flow`'s test. If false,
-    /// `narrow` wouldn't run a query and would return its input type.
-    fn is_test_about(&mut self, reference: &Reference, flow: FlowId, expr: ExprId) -> bool {
+    /// `narrow` wouldn't run a query and would return its input type. `non_nullish` is that of the
+    /// node, for which `narrow_by_falsy_non_nullish` stands in place of `narrow`.
+    fn is_test_about(
+        &mut self,
+        reference: &Reference,
+        flow: FlowId,
+        expr: ExprId,
+        non_nullish: bool,
+    ) -> bool {
         let file = reference.file;
         // A comparison with an access resolves the name of the reference's outermost key.
         if reference.unresolved.get() != 0 {
@@ -4110,16 +4119,23 @@ impl<'p, 's> Checker<'p, 's> {
         {
             return test.concerns(reference);
         }
-        self.analyze_test(file, flow, expr).concerns(reference)
+        self.analyze_test(file, flow, expr, non_nullish)
+            .concerns(reference)
     }
 
     #[inline(never)]
-    fn analyze_test(&mut self, file: FileId, flow: FlowId, expr: ExprId) -> TestSubjects {
+    fn analyze_test(
+        &mut self,
+        file: FileId,
+        flow: FlowId,
+        expr: ExprId,
+        non_nullish: bool,
+    ) -> TestSubjects {
         let mut about = TestSubjects {
             state: TestSubjects::KNOWN,
             ..TestSubjects::default()
         };
-        self.note_test(file, expr, 0, &mut about);
+        self.note_condition(file, expr, non_nullish, &mut about);
         let nodes = self.bound(file).flow.len();
         let memo = &mut self.flow_memo;
         // Nearly all walks are in the file being checked.
@@ -4141,6 +4157,24 @@ impl<'p, 's> Checker<'p, 's> {
     /// `level` counts the constants holding a test that have been followed so far.
     fn note_test(&self, file: FileId, e: ExprId, level: u32, about: &mut impl NarrowingSubjects) {
         self.note_test_in(self.trees(file), e, level, about);
+    }
+
+    /// `note_test` for the test `e` of a `Flow::Cond`. With `non_nullish`, adds what
+    /// `narrow_by_falsy_non_nullish` compares a reference with.
+    fn note_condition(
+        &self,
+        file: FileId,
+        e: ExprId,
+        non_nullish: bool,
+        about: &mut impl NarrowingSubjects,
+    ) {
+        if non_nullish {
+            let trees = self.trees(file);
+            let operand = trees.hir.skip_type_assertions(e);
+            self.note_chain(trees, operand, true, TestSubjects::NO_PROPERTY, about);
+        } else {
+            self.note_test(file, e, 0, about);
+        }
     }
 
     #[inline]
@@ -4490,7 +4524,9 @@ impl<'p, 's> Checker<'p, 's> {
         let file = reference.file;
         let hir = self.hir(file);
         if is_tested_for_presence(hir, self.bound(file), e) {
-            return self.narrow_by_optionality(reference, ty, e, sense);
+            // `narrowType` passes the operand as written.
+            let in_parentheses = is_parenthesized(hir, e);
+            return self.narrow_by_optionality(reference, ty, e, in_parentheses, sense);
         }
         match hir.checked_kind(e) {
             ExprKind::Ident(_) | ExprKind::This | ExprKind::Dot { .. } | ExprKind::Index { .. } => {
@@ -4567,12 +4603,14 @@ impl<'p, 's> Checker<'p, 's> {
         None
     }
 
-    /// `narrowTypeByOptionality`
+    /// `narrowTypeByOptionality`. `in_parentheses` means it's called for the
+    /// `ParenthesizedExpression` around `e`, which is neither an access nor a name.
     fn narrow_by_optionality(
         &mut self,
         reference: &Reference,
         ty: TypeId,
         e: ExprId,
+        in_parentheses: bool,
         is_present: bool,
     ) -> TypeId {
         let include = if is_present {
@@ -4583,8 +4621,7 @@ impl<'p, 's> Checker<'p, 's> {
         if self.matches(reference, e) {
             return self.adjusted_type_with_facts(ty, include);
         }
-        // `narrowType` passes the operand as written, and a parenthesized operand isn't an access.
-        if is_parenthesized(self.hir(reference.file), e) {
+        if in_parentheses {
             return ty;
         }
         if let Some(name) = self.discriminant_access(reference, e, ty) {
@@ -4621,6 +4658,20 @@ impl<'p, 's> Checker<'p, 's> {
             return self.narrow_by_discriminant(ty, name, |c, t| c.type_with_facts(t, include));
         }
         ty
+    }
+
+    /// `getTypeAtFlowCondition` for `FlowFlagsNonNullish`: `e`, the left operand of a `??` or
+    /// `??=`, is falsy but not nullish.
+    fn narrow_by_falsy_non_nullish(
+        &mut self,
+        reference: &Reference,
+        ty: TypeId,
+        e: ExprId,
+    ) -> TypeId {
+        // `SkipOuterExpressions(flow.Node, OEKAll)`
+        let operand = self.hir(reference.file).skip_type_assertions(e);
+        let present = self.narrow_by_optionality(reference, ty, operand, false, true);
+        self.narrow_by_truthiness(reference, present, operand, false, false)
     }
 
     /// `getReferenceCandidate`: the candidate of `x = v`, `x ||= v` and similar is `x`, and that of
@@ -7050,13 +7101,15 @@ impl<'p, 's> Checker<'p, 's> {
                 last_root: 0,
             };
             match node {
-                Flow::Cond { expr, .. } => {
+                Flow::Cond {
+                    expr, non_nullish, ..
+                } => {
                     let test = TestSubjects {
                         state: TestSubjects::KNOWN,
                         ..TestSubjects::default()
                     };
                     let both = &mut NodeAndTestSubjects(about, test);
-                    self.note_test_in(trees, expr, 0, both);
+                    self.note_condition(file, expr, non_nullish, both);
                     tests[i] = both.1;
                 }
                 Flow::Switch { stmt, from, .. } => {
@@ -9083,12 +9136,16 @@ impl<'p, 's> Checker<'p, 's> {
                     before,
                     expr,
                     sense,
+                    non_nullish,
                 } => {
                     // Every condition is applied to an evolving array.
                     if self.is_automatic_type(walk.declared)
-                        || self.is_test_about(&walk.reference, flow, expr)
+                        || self.is_test_about(&walk.reference, flow, expr, non_nullish)
                     {
-                        let then = Pending::Cond(expr, sense);
+                        let then = match non_nullish {
+                            true => Pending::FalsyNonNullish(expr),
+                            false => Pending::Cond(expr, sense),
+                        };
                         pending.push((then, std::mem::take(&mut shared_flow)));
                     } else if shared_flow.is_some() {
                         pending.push((Pending::Nothing, std::mem::take(&mut shared_flow)));
@@ -9493,8 +9550,11 @@ impl<'p, 's> Checker<'p, 's> {
                 }
                 Pending::Nothing => seen,
                 // Only `getTypeAtFlowCondition` returns `never` as is.
-                Pending::Cond(..) if ty.is_never() => seen,
+                Pending::Cond(..) | Pending::FalsyNonNullish(_) if ty.is_never() => seen,
                 Pending::Cond(expr, sense) => self.narrow(reference, seen, expr, sense),
+                Pending::FalsyNonNullish(expr) => {
+                    self.narrow_by_falsy_non_nullish(reference, seen, expr)
+                }
                 Pending::Switch(stmt, from) => self.narrow_by_switch(reference, seen, stmt, from),
                 Pending::Assert(call) => self.narrow_by_assertion(reference, seen, call),
                 Pending::Compound => self.base_of_literal(seen),
@@ -12125,8 +12185,13 @@ impl<'p, 's> Checker<'p, 's> {
                     before,
                     expr,
                     sense,
+                    non_nullish,
                 } => {
-                    if self.test_resolves_key(walk, expr, sense, 0) {
+                    let resolves_key = match non_nullish {
+                        true => self.falsy_non_nullish_resolves_key(walk, expr),
+                        false => self.test_resolves_key(walk, expr, sense, 0),
+                    };
+                    if resolves_key {
                         match self.unnarrowed_type_at(walk, before)? {
                             Unnarrowed::Never => break Unnarrowed::Never,
                             Unnarrowed::Declared | Unnarrowed::Error => {
@@ -12415,6 +12480,14 @@ impl<'p, 's> Checker<'p, 's> {
             },
             _ => false,
         }
+    }
+
+    /// `narrow_by_falsy_non_nullish` by the left operand `e` for the access of `walk`, which
+    /// nothing has narrowed: true if it gets the name of the access.
+    fn falsy_non_nullish_resolves_key(&mut self, walk: &KeyWalk, e: ExprId) -> bool {
+        let hir = self.hir(walk.reference.file);
+        let operand = hir.skip_type_assertions(e);
+        is_access_target(hir, operand) || self.alias_resolves_key(walk, operand)
     }
 
     /// `narrowTypeByBinaryExpression` for `left == right` and the like.
