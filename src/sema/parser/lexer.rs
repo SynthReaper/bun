@@ -9,7 +9,7 @@
 use crate::Rejection;
 use crate::names::{Names, Text};
 use crate::token::T;
-use bun_core::lexer::{is_identifier_part, is_identifier_start, is_white_space_like};
+use bun_core::lexer::{is_identifier_part, is_identifier_start};
 use bun_core::strings::{
     self, CodepointIterator, Cursor, is_js_line_terminator, push_codepoint_wtf8_joined, push_wtf8,
 };
@@ -893,7 +893,7 @@ impl<'a> Lexer<'a> {
         if c == 0x2028 || c == 0x2029 {
             self.newline_before = true;
             self.newline_since_comment = true;
-        } else if !self.is_white_space_between_tokens(c as i32) {
+        } else if !(self.white_space_single_line())(c as i32) {
             self.name_slow(pos, pos);
             return None;
         }
@@ -2329,7 +2329,7 @@ impl<'a> Lexer<'a> {
         // "Whitespaces and semicolons at the end are not likely to be part of the regex"
         while end > start + 1 {
             match decode_last(src.get(..end).unwrap_or_default()) {
-                Some((c, len)) if is_white_space_like(c as i32) || c == u32::from(b';') => {
+                Some((c, len)) if self.is_white_space_like(c as i32) || c == u32::from(b';') => {
                     end -= len
                 }
                 _ => break,
@@ -2472,7 +2472,7 @@ impl Lexer<'_> {
     fn is_javascript_string(&mut self, before: usize, start: usize) -> bool {
         let mut pos = before;
         while let Some((c, len)) = decode(self.src.get(pos..start).unwrap_or_default())
-            && is_white_space_like(c as i32)
+            && self.is_white_space_like(c as i32)
         {
             pos += len;
         }

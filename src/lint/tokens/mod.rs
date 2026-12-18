@@ -452,7 +452,9 @@ fn is_whitespace(text: &[u8]) -> bool {
         at += match bun_core::lexer::char_and_size(text, at) {
             _ if byte <= b' ' => 1,
             (0x2028 | 0x2029, size) => size,
-            (c @ 0x80.., size) if bun_core::lexer::is_white_space_single_line(c) => size,
+            (c @ 0x80.., size) if bun_core::lexer::is_white_space_single_line_or_irregular(c) => {
+                size
+            }
             _ => return false,
         };
     }

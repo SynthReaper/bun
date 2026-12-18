@@ -23110,6 +23110,37 @@ for (const key in {}) @dec abstract class {}
       expect(exitCode).toBe(1);
     });
 
+    // Until TypeScript 7.1 the scanner skipped both (microsoft/TypeScript#65764). U+00A0 is white space.
+    test("U+0085 and U+200B are invalid characters, not white space", async () => {
+      using tokens = project({
+        "a.ts": "export const c = 1 +\u00852;\nexport const d = 1 +\u200B2;\nexport const e = 1 +\u00A02;\n",
+      });
+      const betweenTokens = await check(tokens);
+      expect(betweenTokens.stdout).toMatchInlineSnapshot(`
+        "a.ts(1,21): error TS1127: Invalid character.
+        a.ts(1,22): error TS1134: Variable declaration expected.
+        a.ts(2,21): error TS1127: Invalid character.
+        a.ts(2,22): error TS1134: Variable declaration expected."
+      `);
+      expect(betweenTokens.exitCode).toBe(1);
+
+      // `isValidBigIntString` scans the text. A line separator before the digits is skipped, U+0085 no longer is. `check`
+      // prints each backslash of the output as a slash.
+      using strings = project({
+        "a.ts": `type Big = \`\${bigint}\`;
+export const a: Big = "\\u008512";
+export const b: Big = "\\u202812";
+export const c: Big = "-\\u008512";
+`,
+      });
+      const inBigIntStrings = await check(strings);
+      expect(inBigIntStrings.stdout).toMatchInlineSnapshot(`
+        "a.ts(2,14): error TS2322: Type '"/u008512"' is not assignable to type '\`\${bigint}\`'.
+        a.ts(4,14): error TS2322: Type '"-/u008512"' is not assignable to type '\`\${bigint}\`'."
+      `);
+      expect(inBigIntStrings.exitCode).toBe(1);
+    });
+
     test("`export default I` uses an imported type, unless the statement is misplaced", async () => {
       using dir = project({
         "types.ts": `export interface I { a: 1 }

@@ -1739,8 +1739,14 @@ pub mod lexer {
             || strings::is_unicode_space_separator(codepoint as u32)
     }
 
-    /// `IsWhiteSpaceSingleLine`: accepts two more code points than ECMAScript's WhiteSpace.
+    /// `IsWhiteSpaceSingleLine`: ECMAScript's WhiteSpace since TypeScript 7.2, so not U+0085 and not U+200B.
     pub fn is_white_space_single_line(codepoint: CodePoint) -> bool {
+        is_whitespace(codepoint)
+    }
+
+    /// `IsWhiteSpaceSingleLine` until TypeScript 7.1, and what oxc skips as irregular white space: also U+0085 and
+    /// U+200B.
+    pub fn is_white_space_single_line_or_irregular(codepoint: CodePoint) -> bool {
         is_whitespace(codepoint) || matches!(codepoint, 0x85 | 0x200B)
     }
 
